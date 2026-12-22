@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>ORBIT SNAP</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;background:#0b0d17}
+body{touch-action:none;user-select:none;-webkit-user-select:none;cursor:pointer}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#snd{position:fixed;top:calc(env(safe-area-inset-top,0px) + 12px);right:calc(env(safe-area-inset-right,0px) + 12px);width:44px;height:44px;border:0;background:none;color:#8a90b0;cursor:pointer;z-index:3}
+.over-ui{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 22px);transform:translateX(-50%);display:none;flex-direction:column;align-items:center;gap:10px;width:min(92vw,360px);z-index:3;pointer-events:none}
+.over-ui.show{display:flex}
+.over-row{display:flex;gap:10px;width:100%;justify-content:center;pointer-events:auto}
+.over-btn{padding:11px 18px;border-radius:999px;font:900 13px/1 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:0.06em;text-transform:uppercase;cursor:pointer;touch-action:manipulation;transition:transform 0.1s ease,opacity 0.15s ease}
+.over-btn:active{transform:scale(0.96)}
+.over-btn:disabled{opacity:0.55;cursor:default}
+#revive{border:2px solid #ffe600;background:rgba(11,13,23,0.94);color:#ffe600;box-shadow:0 0 18px rgba(255,230,0,0.4)}
+#share{border:2px solid #00f0ff;background:rgba(11,13,23,0.94);color:#00f0ff;box-shadow:0 0 16px rgba(0,240,255,0.3)}
+#top5{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;padding:7px 12px;border-radius:14px;background:rgba(11,13,23,0.78);border:1px solid rgba(255,255,255,0.12);color:#cfd4ea;font:700 11px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:0.04em}
+#top5 span{padding:2px 6px;border-radius:999px;background:rgba(255,255,255,0.06)}
+#top5 .first{color:#ffe600;background:rgba(255,230,0,0.14)}
+#toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top,0px) + 18px);transform:translateX(-50%);padding:8px 14px;border-radius:999px;background:rgba(11,13,23,0.94);border:1px solid #00f0ff;color:#fff;font:800 12px/1 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:0.06em;opacity:0;pointer-events:none;transition:opacity 0.2s ease;z-index:4}
+#toast.show{opacity:1}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Orbit Snap game"></canvas>
+<button id="snd" aria-label="Toggle sound">
+  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 9h4l5-4v14l-5-4H4z"/>
+    <path id="on" d="M16 9q2 3 0 6M19 6q4 6 0 12"/>
+    <path id="off" d="M17 9l5 6M22 9l-5 6"/>
+  </svg>
+</button>
+<div id="toast" role="status" aria-live="polite"></div>
+<div class="over-ui" id="overUi">
+  <div id="top5" aria-label="Top 5 local scores"></div>
+  <div class="over-row">
+    <button id="revive" class="over-btn" type="button" aria-label="Watch ad for second chance">SECOND CHANCE</button>
+    <button id="share" class="over-btn" type="button" aria-label="Share score card">SHARE</button>
+  </div>
+</div>
+<script>
+(() => {
+'use strict';
+
+const TAU = Math.PI * 2;
+const HALF_START = 0.34, HALF_END = 0.22; // zone half width (radians)
+const SHRINK_HITS = 25;
+const BALL = 0.07;         // ball size, as a part of ring radius
+const START_SPEED = 2.2, SPEED_STEP = 0.09, MAX_SPEED = 6.5;
+const REVIVE_MIN_SCORE = 5; // only offer Second Chance once the run feels worth saving
+const ENABLE_SHARE = true;  // flip to false if a portal forbids share buttons
+const TOP_LIMIT = 5;
+const THEMES = [            // [ball color, zone color]
+  ['#00f0ff', '#ff2bd6'],
+  ['#ff2bd6', '#ffe600'],
+  ['#ffe600', '#00f0ff']
+];
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const btn = document.getElementById('snd');
+const overUi = document.getElementById('overUi');
+const top5El = document.getElementById('top5');
+const reviveBtn = document.getElementById('revive');
+const shareBtn = document.getElementById('share');
+const toastEl = document.getElementById('toast');
+
+// Storage can be blocked inside some iframes, so always use try/catch
+const load = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const save = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+
+/* ---------- Portal / Ad SDK hook ----------
+ * Swap the body of showRewardedAd() with your portal's real SDK call:
+ * - Poki:        return PokiSDK.rewardedBreak();
+ * - CrazyGames:  wrap window.CrazyGames.SDK.ad.requestAd('rewarded', callbacks)
+ * - Own site:    Google AdSense H5 Games Ads adBreak({ type: 'reward', ... })
+ * Return true if the player earned the reward, false otherwise.
+ */
+async function showRewardedAd() {
+  return new Promise(resolve => {
+    setTimeout(() => resolve(true), 600);
+  });
+}
+
+let W, H, D, R, cx, cy;
+let state = 'start';       // 'start' | 'play' | 'paused' | 'over'
+let angle = -Math.PI / 2, dir = 1, speed = START_SPEED, zone = 0.8, half = HALF_START, lockUntil = 0;
+let score = 0, streak = 0, mult = 1, prevBest = 0, isNewBest = false;
+let revived = false, adBusy = false, sharing = false;
+let shareBlob = null, shareFile = null;
+let lastScore = Number(load('orbitSnapLast')) || 0;
+let topScores = loadTopScores();
+let best = topScores[0] || Number(load('orbitSnapBest')) || 0;
+let muted = load('orbitSnapMuted') === '1';
+let shake = 0, pop = 0, flash = 0, phase = 0, time = 0, toastTimer = 0;
+let parts = [], trail = [], wave = null;
+
+function loadTopScores() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('orbitSnapTop5') || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw.map(Number).filter(n => Number.isFinite(n) && n > 0).sort((a, b) => b - a).slice(0, TOP_LIMIT);
+  } catch (e) {
+    return [];
+  }
+}
+function recordScore(finalScore) {
+  prevBest = best;
+  isNewBest = finalScore > 0 && finalScore > prevBest;
+  lastScore = finalScore;
+  save('orbitSnapLast', String(finalScore));
+  if (finalScore > 0) {
+    topScores = [...topScores, finalScore].sort((a, b) => b - a).slice(0, TOP_LIMIT);
+    save('orbitSnapTop5', JSON.stringify(topScores));
+  }
+  best = Math.max(best, topScores[0] || 0, finalScore);
+  save('orbitSnapBest', String(best));
+}
+
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
+}
+
+/* ---------- Audio ---------- */
+let ac;
+function audio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (muted || !AC) return null;
+  if (!ac) ac = new AC();
+  if (ac.state !== 'running') ac.resume();
+  return ac;
+}
+function tone(type, from, to, dur, vol, delay = 0) {
+  const a = audio();
+  if (!a) return;
+  const t = a.currentTime + delay;
+  const o = a.createOscillator(), g = a.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g);
+  g.connect(a.destination);
+  o.start(t);
+  o.stop(t + dur + 0.02);
+}
+function blip(n) {
+  const f = 420 * Math.pow(2, Math.min(n, 30) / 14);
+  tone('triangle', f, f * 1.02, 0.13, 0.25);
+  tone('sine', f * 2, f * 2, 0.09, 0.1, 0.025);
+}
+function thud() {
+  tone('sine', 170, 40, 0.35, 0.8);
+  tone('square', 95, 35, 0.18, 0.15);
+}
+
+/* ---------- UI helpers ---------- */
+function renderTop5() {
+  if (!topScores.length) {
+    top5El.innerHTML = '<span>NO RUNS YET</span>';
+    return;
+  }
+  top5El.innerHTML = topScores
+    .map((s, i) => `<span class="${i === 0 ? 'first' : ''}">#${i + 1} ${s}</span>`)
+    .join('');
+}
+function syncOverUi() {
+  const isOver = state === 'over';
+  overUi.classList.toggle('show', isOver);
+  if (!isOver) return;
+  renderTop5();
+  const showRevive = !revived && score >= REVIVE_MIN_SCORE;
+  reviveBtn.style.display = showRevive ? 'inline-block' : 'none';
+  reviveBtn.disabled = adBusy || sharing;
+  reviveBtn.textContent = adBusy ? 'LOADING...' : 'SECOND CHANCE';
+  shareBtn.style.display = ENABLE_SHARE ? 'inline-block' : 'none';
+  shareBtn.disabled = sharing || adBusy;
+  shareBtn.textContent = sharing ? 'SHARING...' : 'SHARE';
+}
+
+/* ---------- Share Card ---------- */
+function buildShareCard() {
+  const sc = document.createElement('canvas');
+  sc.width = 720;
+  sc.height = 1280;
+  const sctx = sc.getContext('2d');
+  const [ballColor, zoneColor] = theme();
+
+  sctx.fillStyle = '#0b0d17';
+  sctx.fillRect(0, 0, sc.width, sc.height);
+
+  // Subtle ambient glow
+  const grad = sctx.createRadialGradient(360, 560, 40, 360, 560, 460);
+  grad.addColorStop(0, 'rgba(0,240,255,0.16)');
+  grad.addColorStop(1, 'rgba(11,13,23,0)');
+  sctx.fillStyle = grad;
+  sctx.fillRect(0, 0, sc.width, sc.height);
+
+  // Title
+  sctx.textAlign = 'center';
+  sctx.fillStyle = '#00f0ff';
+  sctx.font = '900 54px system-ui,-apple-system,"Segoe UI",sans-serif';
+  sctx.fillText('ORBIT SNAP', 360, 180);
+
+  // Neon ring
+  const r = 210;
+  sctx.lineCap = 'round';
+  sctx.beginPath();
+  sctx.arc(360, 560, r, 0, TAU);
+  sctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  sctx.lineWidth = 10;
+  sctx.stroke();
+
+  sctx.beginPath();
+  sctx.arc(360, 560, r, -0.35, 0.35);
+  sctx.strokeStyle = zoneColor;
+  sctx.lineWidth = 22;
+  sctx.stroke();
+
+  sctx.beginPath();
+  sctx.arc(360 + Math.cos(-2.1) * r, 560 + Math.sin(-2.1) * r, 22, 0, TAU);
+  sctx.fillStyle = ballColor;
+  sctx.fill();
+
+  // Score
+  sctx.fillStyle = '#ffffff';
+  sctx.font = '900 132px system-ui,-apple-system,"Segoe UI",sans-serif';
+  sctx.fillText(String(score), 360, 595);
+
+  sctx.fillStyle = isNewBest ? '#ffe600' : zoneColor;
+  sctx.font = '900 32px system-ui,-apple-system,"Segoe UI",sans-serif';
+  sctx.fillText(isNewBest ? `NEW BEST · #1 ${best}` : `BEST ${best} · LAST ${lastScore}`, 360, 880);
+
+  if (topScores.length) {
+    sctx.fillStyle = '#cfd4ea';
+    sctx.font = '700 26px system-ui,-apple-system,"Segoe UI",sans-serif';
+    sctx.fillText('TOP 5: ' + topScores.map((n, i) => `#${i + 1} ${n}`).join('  '), 360, 955);
+  }
+
+  sctx.fillStyle = '#8a90b0';
+  sctx.font = '700 28px system-ui,-apple-system,"Segoe UI",sans-serif';
+  sctx.fillText('Can you beat my record?', 360, 1120);
+
+  return sc;
+}
+
+function prepareShareCard() {
+  shareBlob = shareFile = null;
+  if (!ENABLE_SHARE) return;
+  try {
+    buildShareCard().toBlob(blob => {
+      if (!blob) return;
+      shareBlob = blob;
+      try {
+        shareFile = new File([blob], 'orbit-snap-score.png', { type: 'image/png' });
+      } catch (e) {}
+    }, 'image/png');
+  } catch (e) {}
+}
+
+function fallbackShare(caption) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(caption).catch(() => {});
+  }
+  if (shareBlob) {
+    const url = URL.createObjectURL(shareBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'orbit-snap-score.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('PNG SAVED & TEXT COPIED');
+  } else {
+    toast('SCORE COPIED');
+  }
+}
+
+function shareScore() {
+  if (!ENABLE_SHARE || sharing || state !== 'over') return;
+  const caption = `I scored ${score} (BEST ${best}) in ORBIT SNAP! Can you beat me?`;
+
+  // Call navigator.share IMMEDIATELY inside the tap gesture so mobile doesn't block it
+  if (navigator.share) {
+    const withFile = shareFile && navigator.canShare && navigator.canShare({ files: [shareFile] });
+    const data = withFile
+      ? { title: 'ORBIT SNAP', text: caption, files: [shareFile] }
+      : { title: 'ORBIT SNAP', text: caption };
+
+    sharing = true;
+    syncOverUi();
+    navigator.share(data)
+      .then(() => toast('SHARED!'))
+      .catch(e => {
+        if (e && e.name === 'AbortError') return;
+        fallbackShare(caption);
+      })
+      .finally(() => {
+        sharing = false;
+        syncOverUi();
+      });
+    return;
+  }
+
+  fallbackShare(caption);
+}
+
+/* ---------- Game logic ---------- */
+const theme = () => THEMES[Math.floor(streak / 5) % THEMES.length];
+
+function placeZone(min = Math.max(1.4, speed * 0.45)) {
+  // Always ahead of the ball, far enough to react
+  half = HALF_START - (HALF_START - HALF_END) * Math.min(streak, SHRINK_HITS) / SHRINK_HITS;
+  zone = angle + dir * (min + Math.random() * (5.2 - min));
+}
+function burst(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * TAU, v = R * (0.5 + Math.random() * 1.8);
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1, color });
+  }
+}
+function start() {
+  state = 'play';
+  score = streak = flash = 0;
+  isNewBest = false;
+  mult = 1;
+  revived = false;
+  adBusy = false;
+  sharing = false;
+  shareBlob = shareFile = null;
+  speed = START_SPEED;
+  parts = [];
+  wave = null;
+  shake = 0;
+  placeZone(2.4); // more time for the first target
+  syncOverUi();
+}
+function continueRun() {
+  revived = true;
+  state = 'paused'; // let player tap when ready after the ad returns
+  parts = [];
+  trail = [];
+  wave = null;
+  shake = 0;
+  placeZone(2.4);   // generous fresh target ahead of the ball
+  last = performance.now();
+  syncOverUi();
+}
+function pauseGame() {
+  if (state === 'play') {
+    state = 'paused';
+    if (ac && ac.state === 'running') ac.suspend().catch(() => {});
+  }
+}
+function resumeGame() {
+  if (state === 'paused') {
+    state = 'play';
+    last = performance.now();
+    audio();
+  }
+}
+async function tryRevive() {
+  if (adBusy || sharing || revived || state !== 'over') return;
+  adBusy = true;
+  syncOverUi();
+  if (ac && ac.state === 'running') ac.suspend().catch(() => {});
+  let rewarded = false;
+  try {
+    rewarded = Boolean(await showRewardedAd());
+  } catch (e) {
+    rewarded = false;
+  }
+  adBusy = false;
+  last = performance.now();
+  if (rewarded && state === 'over') {
+    continueRun();
+  } else {
+    syncOverUi();
+  }
+}
+function tap() {
+  if (adBusy || sharing) return;
+  audio();
+  if (state === 'paused') {
+    resumeGame();
+    return;
+  }
+  if (state !== 'play') {
+    if (performance.now() < lockUntil) return; // a late tap is not a retry
+    start(); blip(0); return;
+  }
+
+  const x = cx + Math.cos(angle) * R, y = cy + Math.sin(angle) * R;
+  const gap = Math.atan2(Math.sin(angle - zone), Math.cos(angle - zone));
+
+  if (Math.abs(gap) <= half + BALL) {
+    streak++;
+    const next = 1 + Math.floor(streak / 5);
+    if (next > mult) flash = 1;
+    mult = next;
+    score += mult;
+    if (score > best) best = score;
+    burst(x, y, theme()[1], 30);
+    wave = { x, y, t: 1 };
+    dir *= -1;
+    trail = []; // fresh tail after the snap
+    speed = Math.min(MAX_SPEED, speed + SPEED_STEP);
+    placeZone();
+    pop = 1;
+    shake = 7;
+    blip(streak);
+  } else {
+    gameOver();
+  }
+}
+function gameOver() {
+  state = 'over';
+  lockUntil = performance.now() + 300; // same for wrong tap and pass
+  recordScore(score);
+  prepareShareCard();
+  shake = 20;
+  burst(cx + Math.cos(angle) * R, cy + Math.sin(angle) * R, '#ff3b6b', 45);
+  thud();
+  syncOverUi();
+}
+
+/* ---------- Drawing ---------- */
+function arc(a0, a1, color, width, glow, ccw) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, a0, a1, ccw);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = glow * D;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+function dot(x, y, r, color, glow = 0) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, TAU);
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = glow * D;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+function text(str, dy, size, color, alpha = 1, scale = 1) {
+  ctx.save();
+  ctx.translate(cx, cy + dy);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = alpha;
+  ctx.font = `900 ${size}px system-ui,-apple-system,"Segoe UI",sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = ctx.shadowColor = color;
+  ctx.shadowBlur = 14 * D;
+  ctx.fillText(str, 0, 0, R * 1.7);
+  ctx.restore();
+}
+
+function draw() {
+  const [ballColor, zoneColor] = theme();
+  const pulse = 0.5 + 0.5 * Math.sin(phase);
+  const br = R * BALL;
+
+  ctx.setTransform(D, 0, 0, D, 0, 0);
+  ctx.fillStyle = '#0b0d17';
+  ctx.fillRect(0, 0, W, H);
+  ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  ctx.lineCap = 'round';
+
+  arc(0, TAU, 'rgba(255,255,255,0.09)', R * 0.04, 0);
+  arc(zone - half, zone + half, zoneColor, R * (0.085 + 0.035 * pulse), 12 + 20 * pulse);
+
+  // Glowing trail
+  for (let i = 1; i < trail.length; i++) {
+    const k = i / trail.length, a0 = trail[i - 1].a, a1 = trail[i].a;
+    ctx.globalAlpha = k * 0.5;
+    arc(a0, a1, ballColor, br * 2 * k, 0, a1 < a0);
+  }
+  ctx.globalAlpha = 1;
+
+  const x = cx + Math.cos(angle) * R, y = cy + Math.sin(angle) * R;
+  const color = state === 'over' ? '#ff3b6b' : ballColor;
+  dot(x, y, br, color, 26);
+  dot(x, y, br * 0.45, '#fff');
+
+  // Particles and shockwave
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of parts) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    dot(p.x, p.y, br * 0.4 * p.life, p.color);
+  }
+  if (wave) {
+    ctx.globalAlpha = wave.t;
+    ctx.beginPath();
+    ctx.arc(wave.x, wave.y, br + (1 - wave.t) * R * 0.4, 0, TAU);
+    ctx.strokeStyle = zoneColor;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+
+  if (state === 'start') {
+    text('TAP TO START', 0, R * 0.16, '#fff', 0.6 + 0.4 * pulse);
+    if (best > 0) text(`BEST ${best} · LAST ${lastScore}`, R * 0.44, R * 0.11, zoneColor, 0.85);
+  } else if (state === 'play') {
+    text(score, 0, R * 0.65, '#fff', 1, 1 + 0.35 * pop);
+    if (flash > 0) text('x' + mult, R * 0.52, R * 0.22, zoneColor, flash);
+  } else if (state === 'paused') {
+    text('PAUSED', -R * 0.1, R * 0.22, '#fff', 0.95);
+    text('TAP TO RESUME', R * 0.22, R * 0.11, ballColor, 0.65 + 0.35 * pulse);
+  } else {
+    text(score, -R * 0.34, R * 0.54, '#fff');
+    const diff = Math.max(0, prevBest - score + 1);
+    const sub = isNewBest ? 'NEW BEST!' : (prevBest > 0 ? `${diff} TO BEAT BEST` : `LAST ${lastScore}`);
+    text(sub, R * 0.08, R * 0.12, isNewBest ? '#ffe600' : zoneColor);
+    text(`BEST ${best} · LAST ${lastScore}`, R * 0.32, R * 0.1, '#cfd4ea', 0.85);
+    text('TAP TO RETRY', R * 0.56, R * 0.12, ballColor, 0.65 + 0.35 * pulse);
+  }
+}
+
+/* ---------- Loop ---------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.max(0, Math.min((now - last) / 1000, 0.05));
+  last = now;
+
+  if (state !== 'paused') {
+    time += dt;
+    phase += dt * (4 + Math.min(Math.floor(streak / 5), 5) * 2.2);
+
+    if (state !== 'over') angle += dir * (state === 'play' ? speed : 1.6) * dt;
+    // Ball passed the zone without a tap.
+    // angle and zone are unwrapped on purpose: atan2 here would read a zone
+    // far ahead as already passed.
+    if (state === 'play' && dir * (angle - zone) > half + BALL) {
+      gameOver();
+    }
+    trail.push({ a: angle, t: time });
+    while (trail.length && time - trail[0].t > 0.18) trail.shift();
+
+    for (const p of parts) {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= Math.exp(-4 * dt);
+      p.vy *= Math.exp(-4 * dt);
+      p.life -= dt * 2;
+    }
+    parts = parts.filter(p => p.life > 0);
+    if (wave && (wave.t -= dt * 3) <= 0) wave = null;
+    shake *= Math.exp(-14 * dt);
+    pop = Math.max(0, pop - dt * 6);
+    flash = Math.max(0, flash - dt * 1.3);
+  }
+
+  draw();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- Screen and input ---------- */
+function resize() {
+  D = Math.min(window.devicePixelRatio || 1, 3);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  cv.width = Math.round(W * D);
+  cv.height = Math.round(H * D);
+  cx = W / 2;
+  cy = H / 2;
+  R = Math.min(W, H) * 0.37;
+  parts = [];
+}
+function soundIcon() {
+  document.getElementById('on').style.display = muted ? 'none' : '';
+  document.getElementById('off').style.display = muted ? '' : 'none';
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    pauseGame();
+  } else {
+    last = performance.now();
+  }
+});
+window.addEventListener('blur', pauseGame);
+
+window.addEventListener('resize', resize);
+window.addEventListener('pointerdown', e => {
+  if (e.button > 0 || e.target.closest('#snd') || e.target.closest('.over-ui')) return;
+  e.preventDefault();
+  tap();
+});
+// Some phones allow sound only after the finger lifts
+window.addEventListener('pointerup', () => audio());
+window.addEventListener('touchend', () => audio());
+window.addEventListener('keydown', e => {
+  if (e.code !== 'Space') return;
+  e.preventDefault();
+  if (!e.repeat) tap();
+});
+window.addEventListener('contextmenu', e => e.preventDefault());
+btn.addEventListener('click', () => {
+  muted = !muted;
+  save('orbitSnapMuted', muted ? '1' : '0');
+  soundIcon();
+  audio();
+  btn.blur();
+});
+reviveBtn.addEventListener('click', e => {
+  e.stopPropagation();
+  tryRevive();
+  reviveBtn.blur();
+});
+shareBtn.addEventListener('click', e => {
+  e.stopPropagation();
+  shareScore();
+  shareBtn.blur();
+});
+
+resize();
+soundIcon();
+syncOverUi();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
